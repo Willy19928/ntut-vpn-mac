@@ -1,0 +1,39 @@
+name: Test
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: shellcheck -S warning vpn.command
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        tests:
+          - test_hold test_first_failures test_rejected_later test_window_closed test_no_user
+          - test_outage test_outage_limit test_expired
+          - test_setup test_hanging test_second_copy
+          - test_failure_limit test_recover test_stuck test_stuck_logout test_offline test_crash test_power_loss
+          - test_sleep test_ctrl_z test_old_files
+          - real_connect real_rejected real_expired real_killed
+          - real_outage real_rekey real_hung_logout real_repair
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: /bin/bash -n vpn.command
+      - if: startsWith(matrix.tests, 'real_')
+        run: brew install openconnect
+      - run: python3 tests/test-vpn.py ${{ matrix.tests }}

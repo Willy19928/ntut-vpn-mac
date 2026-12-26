@@ -9,10 +9,10 @@ A script for connecting to the National Taipei University of Technology VPN (`vp
 ## Features
 
 - **Automatic reconnect**: the university's official client is forcibly disconnected after about 4 hours. This script logs in again on its own when the connection drops, without asking for the password again.
-- **One authorization**: the sudo ticket is renewed every 60 seconds while the script runs, so reconnecting hours later does not ask for your Mac password again.
+- **One authorization**: you enter your Mac password once at the start; reconnecting or waking from sleep does not ask for it again.
 - **Nothing saved**: you type the VPN password at every start; it is never written to a file or the log.
 - **OpenConnect signature check**: `openconnect` is verified with `codesign` before use, and the script refuses to run it if the signature is invalid.
-- **Cleans up only its own connection**: on exit it stops only the OpenConnect process it started, flushes the DNS cache and revokes the sudo ticket.
+- **Restores the network settings**: on exit it stops the OpenConnect it started and sets DNS back to what it was before.
 
 ## Requirements
 
@@ -82,26 +82,27 @@ bash ~/Downloads/vpn.command
 1. Double-click `vpn.command` (or run it in Terminal); a Terminal window opens.
 2. Enter your **Mac login password** (for sudo) first, then your **VPN password**. The VPN password must be entered within 60 seconds and is not echoed.
 3. Once "VPN 隧道已建立" (tunnel established) appears, campus resources are reachable.
-4. Press **Ctrl+C** in Terminal to disconnect; the script stops OpenConnect and restores the system state. Do not just close the Terminal window.
+4. Press **Ctrl+C** in Terminal to disconnect and wait for "VPN 服務已完全終止" (stopped). Closing the window also disconnects and restores the network settings.
 
 The script's messages are in Traditional Chinese.
 
 ## How reconnecting works
 
-- OpenConnect runs in the background, and the script checks every 5 seconds that it is still alive.
-- After a drop it waits 5 seconds and logs in again, longer after repeated failures (5 × failures seconds).
-- A connection that stays up for 60 seconds resets the failure count; 3 failures in a row stop the script to avoid locking the account.
-- To be able to log in again, the VPN password stays in a shell variable while the script runs. It is overwritten and cleared on exit and never written to disk.
+- When the tunnel drops briefly, OpenConnect reconnects by itself first; if that takes more than 120 seconds, the script logs in again.
+- When a stable connection (60 seconds or more) ends, it logs in again at once. If that fails, it waits 5, 10, 20, then 30 seconds between tries and stops after 5 failures in a row.
+- While the university's server cannot be reached (for example, no internet), it keeps trying for up to 60 minutes, apart from the 5 failures. The password has not been sent at that point.
+- If the very first connection fails, the login is rejected or the certificate check fails, it stops at once and never sends the password repeatedly.
+- It uses the HTTPS/TLS tunnel only (`--no-dtls`), because the ESP/UDP tunnel can drop for minutes when the server changes keys.
+- To be able to log in again, the VPN password stays in memory while the script runs. It is never written to disk.
 
 ## What it changes
 
 - While connected, the vpnc-script installed by Homebrew sets routes and DNS as pushed by the university server, including:
   - adding the VPN interface's (`utun`) DNS to the system DNS configuration;
   - setting the DNS of the active network service (for example Wi-Fi) to the university's DNS with `networksetup -setdnsservers`. This setting **persists across restarts**.
-- On a normal disconnect, vpnc-script removes the VPN interface's DNS and sets that network service's DNS back to empty (automatic). If you had set DNS servers manually, you need to set them again afterwards.
-- On exit it flushes the DNS cache (`dscacheutil -flushcache`, reloading `mDNSResponder`) and runs `sudo -k`.
-- All Terminal output is appended to `~/vpn.log` (mode 600). Above 1 MB the log is renamed to `~/vpn.log.old` and started fresh. It holds no password, but does contain the username and connection details.
-- While running it keeps a PID file `~/.vpn_ntut_<PID>.pid` in your home folder and deletes it on exit.
+- On disconnect these are removed and DNS is set back to what it was, including DNS servers you had set yourself.
+- While running it keeps its state in `/var/db/ntut-vpn` (readable by root only, no password) and deletes it on exit.
+- All Terminal output is appended to `~/vpn.log` (mode 600). Above 1 MB the log is renamed to `~/vpn.log.old` and started fresh. It holds no password, login cookie or username, but does contain connection details.
 
 ## Troubleshooting
 
@@ -122,76 +123,21 @@ codesign -v "$(command -v openconnect)" && echo signature OK
 
 See Installation step 4: run `chmod +x`, use right-click → Open the first time, or run it with `bash vpn.command`.
 
-### It stops after 3 failures in a row
+### "第一次連線失敗" (first connection failed) or "登入被拒" (login rejected)
 
-The script tries at most 3 times in a row so the account does not get locked. A wrong username (line 7) or password also uses up those attempts, so check your credentials first, then check that your normal internet works, and run it again.
+Check your username (line 7) and password, then check that your normal internet works, and run it again.
 
-### No internet after an abnormal exit
+### No internet after a crash or power loss
 
-Force-quitting Terminal, killing the script, a crash or a power loss can skip the disconnect cleanup. Check these in order:
+The university's DNS is written into the network service settings and survives a restart, so you may be "connected but web pages do not load". Run `vpn.command` once more; it restores what the last run left behind first.
 
-**1. Make sure no OpenConnect is left running**
-
-OpenConnect runs in the background and may keep running if the script was killed:
+You can also set DNS back to automatic yourself (replace `Wi-Fi` with the network service you use):
 
 ```bash
-pgrep -l openconnect
+sudo networksetup -setdnsservers Wi-Fi Empty
 ```
 
-If it prints anything, let it exit normally so it runs its own disconnect cleanup:
-
-```bash
-sudo kill -INT $(pgrep openconnect)
-```
-
-**2. Make sure the DNS was cleared**
-
-This is the most important step. The university's DNS is written into the network service settings and survives a restart; without the VPN those servers are usually unreachable, so you get "connected but web pages do not load".
-
-List the network services, then check the DNS of the one in use (usually `Wi-Fi`):
-
-```bash
-networksetup -listallnetworkservices
-networksetup -getdnsservers Wi-Fi
-```
-
-- `There aren't any DNS Servers set on Wi-Fi.`: fine, DNS comes from the network automatically.
-- The university's DNS addresses (the ones OpenConnect showed while connecting): the DNS was not cleared. Set it back to automatic:
-
-  ```bash
-  sudo networksetup -setdnsservers Wi-Fi Empty
-  ```
-
-  If you had your own DNS servers before, set those instead, for example `sudo networksetup -setdnsservers Wi-Fi 1.1.1.1 8.8.8.8`.
-
-You can also check and remove them in System Settings → Network → Wi-Fi → Details → DNS.
-
-Then check that no VPN interface is left in the system DNS configuration:
-
-```bash
-scutil --dns | grep -n utun
-```
-
-Without the VPN connected this should print nothing. If it does, run `vpn.command` once more and press Ctrl+C after it connects so vpnc-script removes it, or restart the Mac.
-
-Finally flush the DNS cache:
-
-```bash
-sudo dscacheutil -flushcache
-sudo killall -HUP mDNSResponder
-```
-
-**3. Check routes**
-
-```bash
-netstat -rn -f inet | grep utun
-```
-
-With no VPN connected and no other VPN software running, there should be no IPv4 routes through `utun`. Leftover routes are cleared by turning Wi-Fi off and on, or by restarting.
-
-**4. Still not working**
-
-Turn Wi-Fi off and on, or restart the Mac. A restart clears routes and the VPN interface but **not** the DNS written to the network service in step 2, so check step 2 regardless.
+If you had your own DNS servers before, use them in place of `Empty`.
 
 ## License
 

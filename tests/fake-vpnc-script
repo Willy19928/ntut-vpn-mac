@@ -1,0 +1,17 @@
+#!/bin/sh
+# Records each call and changes the DNS of $SERVICE like the real vpnc-script.
+D=/tmp/ntut-vpn-test
+echo "$reason $TUNDEV $VPNPID" >> $D/script-calls
+SERVICE="$(cat $D/service)"
+case "$reason" in
+connect)
+    route add -host "$VPNGATEWAY" -gateway "$(route -n get default | awk '/gateway:/ {print $2}')" >/dev/null 2>&1
+    networksetup -setdnsservers "$SERVICE" $INTERNAL_IP4_DNS
+    [ "$FAKE_SETUP" = setupfail ] && exit 1
+    [ "$FAKE_SETUP" = setuphang ] && sleep 7777 ;;
+disconnect)
+    [ -e $D/slow-disconnect ] && sleep 2
+    # With no network the real one cannot tell which service to restore.
+    [ -e $D/offline ] || networksetup -setdnsservers "$SERVICE" Empty ;;
+esac
+exit 0
