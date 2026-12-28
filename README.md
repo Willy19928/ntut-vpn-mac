@@ -100,7 +100,7 @@ bash ~/Downloads/vpn.command
   - 用 `networksetup -setdnsservers` 把目前使用中的網路服務（例如 Wi-Fi）的 DNS 改成學校的 DNS。這是**會保留到重新開機之後**的設定。
 - 斷線時移除上述設定，並把 DNS 改回連線前的樣子（包括你手動設定的 DNS）。
 - 執行期間的狀態放在 `/var/db/ntut-vpn`（只有 root 能讀，不含密碼），結束時刪除。
-- 終端機的完整輸出會附加到 `~/vpn.log`（權限 600），超過 1 MB 時改名為 `~/vpn.log.old` 後重新開始。紀錄不含密碼、登入 cookie 與帳號，但含連線資訊。
+- 終端機的完整輸出會附加到 `~/vpn.log`（權限 600），超過 1 MB 時改名為 `~/vpn.old.log` 後重新開始。紀錄不含密碼、登入 cookie 與帳號，但含連線資訊。
 
 ## 故障排除
 

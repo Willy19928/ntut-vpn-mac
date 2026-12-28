@@ -41,7 +41,7 @@ def leftovers():
 
 class Run:
     def __init__(self, plan, mode="", shell=False, home={}, **limits):
-        for name in ("mode", "requests", "plan", "runs", "script-calls", "offline", "slow-disconnect", "injected"):
+        for name in ("mode", "requests", "plan", "runs", "hooks", "script-calls", "offline", "slow-disconnect", "injected"):
             sh("sudo rm -f %s/%s" % (DIR, name))
         open(DIR + "/plan", "w").write(plan)
         os.chmod(DIR + "/plan", 0o666)
@@ -133,6 +133,8 @@ def test_hold():
     r.ctrl_c()
     check("Ctrl+C ends it", r.end() and r.code == 0, r.out)
     check("Ctrl+C: the closing message is shown and logged", "已完全終止" in r.out and "已完全終止" in r.log(), r.out)
+    calls = sh("sudo cat %s/script-calls" % DIR)
+    check("the network settings are restored once", calls.count("disconnect") == 1, calls)
     run = r.runs()[0]
     check("the password arrives unchanged", run["password"] == PASSWORD, repr(run["password"]))
     check("TLS only, with time stamps", "--no-dtls" in run["args"] and "--timestamp" in run["args"], run["args"])
@@ -172,8 +174,16 @@ def test_rejected_later():
     check("a login rejected later stops at once", r.end() and r.code == 1 and "不再用同一組密碼" in r.out and len(r.runs()) == 2, r.out)
 
 def test_expired():
-    r = Run("expired:1 expired:4 hold")
-    check("'Invalid user name' from the logout is not a login error", r.until("隧道已建立", 40, 3), r.out)
+    r = Run("expired:1 expired:4 expired:5 hold")
+    check("'Invalid user name' from the logout is not a login error", r.until("中斷約", 60, 3), r.out)
+    # It may be seen while it really is reconnecting, but not every time.
+    check("no 'reconnecting' after OpenConnect has ended", r.out.count("正在重新連線") < 3, r.out)
+    shown = [int(n) for n in re.findall(r"中斷約 (\d+) 秒", r.out)]
+    hooks = [json.loads(l) for l in sh("sudo cat %s/hooks" % DIR).splitlines()]
+    lost = [h[1] for h in hooks if h[0] == "attempt-reconnect"]
+    back = [h[2] for h in hooks if h[0] == "connect"][1:]
+    real = [b - a for a, b in zip(lost, back)]
+    check("the time without a tunnel is right", len(shown) == len(real) == 3 and all(abs(s - t) < 2 for s, t in zip(shown, real)), (shown, real))
     r.ctrl_c()
     r.end()
     clean("expired", r, [])
@@ -191,6 +201,15 @@ def test_recover():
     r.ctrl_c()
     r.end()
     clean("recover", r, [])
+
+def test_rekey():
+    r = Run("rekey hold")
+    check("a planned rekey is not shown as a lost tunnel", r.until("金鑰已更換") and "更換金鑰，正在重建" in r.out and "[警告]" not in r.out, r.out)
+    check("a drop after it is", r.until("通道已恢復") and r.out.count("正在重新連線") == 1, r.out)
+    check("so is a rekey that needs a second try", r.until("通道已恢復", 40, 2) and r.out.count("正在重新連線") == 2 and r.out.count("金鑰已更換") == 1, r.out)
+    r.ctrl_c()
+    r.end()
+    clean("rekey", r, [])
 
 def test_stuck():
     r = Run("stuck hold")
@@ -286,12 +305,21 @@ def test_old_files():
     r = Run("badpassword", home={".vpn_ntut_123.pid": b"99999999\n", "vpn.log": cookie, "vpn.log.old": cookie,
                                  ".!123!vpn.log": cookie, ".!456!vpn.log.old": cookie})
     r.end()
-    old = open(DIR + "/home/vpn.log.old", encoding="utf-8", errors="replace").read()
+    old = open(DIR + "/home/vpn.old.log", "rb").read()
+    check("an old log is kept, as valid UTF-8", old.count(b"\n") == 3 and old.decode("utf-8", "ignore").encode() == old, old)
+    check("so is the start of the log", r.log().startswith("not UTF-8: \nGlobalProtect"), r.log())
+    old = old.decode("utf-8", "replace")
     check("an old version's PID file is removed", not os.path.exists(DIR + "/home/.vpn_ntut_123.pid"))
     check("login cookies in old logs are masked", "OLDCOOKIE" not in r.log() + old and "other line" in r.log() and "other line" in old, r.log() + old)
     files = sorted(os.listdir(DIR + "/home"))
-    check("no temporary copy of a log is left", files == ["vpn.log", "vpn.log.old"], files)
+    check("no temporary copy of a log is left", files == ["vpn.log", "vpn.old.log"], files)
     check("text that is not UTF-8 causes no error", "illegal byte" not in r.out and "登入被拒" in r.out, r.out)
+    big = "一行紀錄\n".encode() * 90000 + cookie
+    r = Run("badpassword", home={"vpn.log": big, "vpn.old.log": b"older\n"})
+    r.end()
+    old = open(DIR + "/home/vpn.old.log", encoding="utf-8").read()
+    check("a log over 1 MB becomes the old log", old.count("一行紀錄\n") == 90000 and "other line" in old and "OLDCOOKIE" not in old and "一行紀錄" not in r.log(), old[-300:])
+    check("logs stay private", all(oct(os.stat(DIR + "/home/" + f).st_mode)[-3:] == "600" for f in ("vpn.log", "vpn.old.log")))
 
 def test_no_user():
     text = open(HERE + "/../vpn.command", encoding="utf-8").read()
@@ -417,7 +445,7 @@ def real_outage():
 
 def real_rekey():
     r = Run("", "rekey", RECOVER_SECONDS=30)
-    check("real: a rekey keeps the session", r.until("通道已恢復", 60), r.out + requests())
+    check("real: a rekey keeps the session", r.until("金鑰已更換", 60) and "正在重新連線" not in r.out, r.out + requests())
     check("real: ... with one login", requests().count(" login.esp") == 1, requests())
     r.ctrl_c()
     r.end()

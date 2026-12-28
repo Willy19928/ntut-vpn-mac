@@ -7,6 +7,7 @@ VPN_HOST="vpn.ntut.edu.tw"
 VPN_USER=""  # 填入你的 VPN 帳號
 
 LOGFILE="$HOME/vpn.log"
+OLD_LOGFILE="$HOME/vpn.old.log"  # 超過 1 MB 時換下來的上一份
 SUDO_PROMPT="請輸入 Mac 登入密碼以授權 VPN: "
 STATE_DIR="/private/var/db/ntut-vpn"  # 只有 root 能讀；正常結束時會刪除
 
@@ -139,12 +140,12 @@ restore_with_script() {
 finish_session() {
     local dir="$1" i=0 tundev address
     if [[ -s "$dir/env" ]]; then
-        while [[ $i -lt 10 ]] && grep -qx 'disconnect' "$dir/events" && ! grep -qx 'disconnect.done' "$dir/events" &&
+        while [[ $i -lt 10 ]] && grep -Eqx 'disconnect( .*)?' "$dir/events" && ! grep -q '^disconnect\.done' "$dir/events" &&
             kill -0 "$(cat "$dir/hook.pid" 2>/dev/null)" 2>/dev/null; do
             sleep 1
             i=$((i + 1))
         done
-        if ! grep -qx 'disconnect.done' "$dir/events"; then
+        if ! grep -q '^disconnect\.done' "$dir/events"; then
             tundev="$(env_value "$dir" TUNDEV)"
             address="$(env_value "$dir" INTERNAL_IP4_ADDRESS)"
             # 介面已消失，編號可能被其他 VPN 拿去用；不是自己的就不要動到它。
@@ -184,34 +185,62 @@ server_unreachable() (
 )
 
 tunnel_usable() {
-    CONNECTED_AT=$AWAKE
+    local seconds
+    CONNECTED_AT=$1
     if [[ -n "$OUTAGE_SINCE" ]]; then
-        say "[資訊] 通道已恢復，中斷約 $((AWAKE - OUTAGE_SINCE)) 秒。"
-        OUTAGE_SINCE=""
+        seconds=$(($1 - OUTAGE_SINCE))
+        if [[ $seconds -lt 0 ]]; then seconds=0; fi
+        if [[ $REKEYING -eq 1 ]]; then
+            say "[資訊] 金鑰已更換，通道中斷約 ${seconds} 秒。"
+        else
+            say "[資訊] 通道已恢復，中斷約 ${seconds} 秒。"
+        fi
     fi
+    OUTAGE_SINCE="" REKEYING=0
 }
 
+count_rekeys() { LC_ALL=C grep -c 'GlobalProtect rekey due' "$SESSION/output"; }
+
 read_events() {
-    local event
-    while IFS= read -r event <&5; do
+    local event at
+    while read -r event at <&5; do
+        # 事件最多晚 2 秒才讀到，要換算成實際發生時的清醒時間。
+        at=$(($(date +%s) - at))
+        if [[ $at -lt 0 || $at -gt 15 ]]; then at=0; fi
+        at=$((AWAKE - at))
         case "$event" in
             connect.done)
                 CONNECTED=1
                 EVER_CONNECTED=1
                 say "[資訊] VPN 隧道已建立。按 Ctrl+C 斷線。"
-                tunnel_usable
+                tunnel_usable "$at"
                 ;;
             connect.failed) SETUP_FAILED=1 ;;
             attempt-reconnect)
                 if [[ -z "$RECOVERING_SINCE" ]]; then
-                    RECOVERING_SINCE=$AWAKE
-                    OUTAGE_SINCE=$AWAKE
+                    RECOVERING_SINCE=$at
+                    OUTAGE_SINCE=$at
+                    if [[ $(count_rekeys) -gt $REKEYS ]]; then REKEYING=1; fi
+                elif [[ $REKEYING -eq 1 ]]; then
+                    REKEYING=0  # 換金鑰時第一次沒連上，就是真的中斷了
+                else
+                    continue
+                fi
+                if [[ $ENDED -eq 1 ]]; then
+                    :  # OpenConnect 已經結束，沒有在重連
+                elif [[ $REKEYING -eq 1 ]]; then
+                    say "[資訊] 學校定期更換金鑰，正在重建通道。"
+                else
                     say "[警告] 通道中斷，OpenConnect 正在重新連線。"
                 fi
                 ;;
             reconnect.done)
                 RECOVERING_SINCE=""
-                tunnel_usable
+                REKEYS=$(count_rekeys)
+                tunnel_usable "$at"
+                ;;
+            disconnect)
+                if [[ $CONNECTED -eq 1 && -z "$OUTAGE_SINCE" ]]; then OUTAGE_SINCE=$at; fi
                 ;;
         esac
     done
@@ -225,6 +254,7 @@ run_session() {
     SESSION_NUMBER=$((SESSION_NUMBER + 1))
     SESSION="$STATE_DIR/session-$SESSION_NUMBER"
     CONNECTED=0 STABLE=0 FORCED=0 SETUP_FAILED=0 CONNECTED_AT=0 RECOVERING_SINCE=""
+    REKEYS=0 REKEYING=0 ENDED=0
     mkdir "$SESSION" || return 1
     : > "$SESSION/events"
     : > "$SESSION/output"
@@ -235,7 +265,7 @@ run_session() {
     cat > "$SESSION/hook" <<'HOOK'
 #!/bin/sh
 echo $$ > "$NTUT_SESSION/hook.pid"
-echo "$reason" >> "$NTUT_SESSION/events"
+echo "$reason $(date +%s)" >> "$NTUT_SESSION/events"
 if [ "$reason" = connect ]; then
     export -p > "$NTUT_SESSION/env"
     # 先前留下的路由會讓 vpnc-script 加不上新的，通往學校的流量就會走到舊閘道。
@@ -245,9 +275,9 @@ fi
 "$NTUT_VPNC_SCRIPT"
 result=$?
 if [ "$reason" = connect ] && [ $result -ne 0 ]; then
-    echo connect.failed >> "$NTUT_SESSION/events"
+    echo "connect.failed $(date +%s)" >> "$NTUT_SESSION/events"
 else
-    echo "$reason.done" >> "$NTUT_SESSION/events"
+    echo "$reason.done $(date +%s)" >> "$NTUT_SESSION/events"
 fi
 exit $result
 HOOK
@@ -314,6 +344,7 @@ HOOK
     i=0
     while kill -0 "$job" 2>/dev/null && [[ $i -lt 50 ]]; do sleep 0.1; i=$((i + 1)); done
     tick
+    ENDED=1
     read_events
     exec 5<&-
 }
@@ -443,22 +474,31 @@ sudo -p "$SUDO_PROMPT" -v || exit 1
 trap 'sudo -k' EXIT
 echo
 
-# Log 權限與輪替
+# Log 權限與輪替（舊版把上一份叫做 vpn.log.old，按兩下打不開）
+if [[ -f "${LOGFILE}.old" ]]; then mv -f "${LOGFILE}.old" "$OLD_LOGFILE"; fi
 touch "$LOGFILE"
 chmod 600 "$LOGFILE"
 if [[ "$(stat -f%z "$LOGFILE" 2>/dev/null || echo 0)" -gt 1048576 ]]; then
-    mv "$LOGFILE" "${LOGFILE}.old"
+    mv -f "$LOGFILE" "$OLD_LOGFILE"
     touch "$LOGFILE"
     chmod 600 "$LOGFILE"
 fi
-# 舊版留下的 PID 檔、sed 失敗時留下的紀錄暫存檔，以及紀錄裡沒有遮蔽的登入 cookie
+# 舊版留下的 PID 檔、sed 失敗時留下的紀錄暫存檔，以及紀錄裡沒有遮蔽的登入 cookie 和亂碼
 rm -f "$HOME"/.\![0-9]*\!vpn.log "$HOME"/.\![0-9]*\!vpn.log.old
 for f in "$HOME"/.vpn_ntut_*.pid; do
     if [[ -f "$f" ]] && ! ps -p "$(cat "$f")" >/dev/null 2>&1; then rm -f "$f"; fi
 done
-for f in "$LOGFILE" "${LOGFILE}.old"; do
+for f in "$LOGFILE" "$OLD_LOGFILE"; do
+    if [[ ! -f "$f" ]]; then continue; fi
     if LC_ALL=C grep -q 'userauthcookie=[^*]' "$f" 2>/dev/null; then
         LC_ALL=C sed -i '' -E 's/(userauthcookie=)[^[:space:]]+/\1***/g' "$f"
+    fi
+    # 有不合 UTF-8 的字元時，「文字編輯」會打不開整個檔案。
+    if ! iconv -f UTF-8 -t UTF-8 "$f" >/dev/null 2>&1; then
+        CLEAN="$(mktemp)" || continue
+        iconv -c -f UTF-8 -t UTF-8 "$f" > "$CLEAN" 2>/dev/null
+        if [[ "$(wc -l < "$CLEAN")" -eq "$(wc -l < "$f")" ]]; then cat "$CLEAN" > "$f"; fi
+        rm -f "$CLEAN"
     fi
 done
 exec > >(trap '' INT TERM HUP QUIT; exec tee -a "$LOGFILE") 2>&1

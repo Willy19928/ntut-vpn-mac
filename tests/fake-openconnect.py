@@ -31,7 +31,10 @@ def say(text):
     print(text, flush=True)
 
 def hook(reason):
+    start = time.time()
     subprocess.call(["/bin/sh", "-c", script], env=dict(env, reason=reason), start_new_session=True)
+    with open(DIR + "/hooks", "a") as f:
+        f.write(json.dumps([reason, start, time.time()]) + "\n")
 
 def wait(limit):
     end = time.time() + limit
@@ -91,6 +94,7 @@ if scenario == "connect":      # the server ends the session
     wait(float(seconds)); finish(1)
 if scenario == "expired":      # logout reports an "Invalid user name" that is not a login error
     wait(float(seconds))
+    hook("attempt-reconnect")
     say("Cookie is no longer valid, ending session")
     say("Invalid user name")
     say("Logout failed.")
@@ -99,6 +103,11 @@ if scenario == "expired":      # logout reports an "Invalid user name" that is n
     sys.exit(2)
 if scenario == "recover":      # OpenConnect reconnects by itself
     wait(1); hook("attempt-reconnect"); wait(float(seconds)); hook("reconnect")
+    wait(3600); finish(0)
+if scenario == "rekey":        # a planned rekey, a drop, and a rekey that does not work at once
+    wait(1); say("GlobalProtect rekey due"); hook("attempt-reconnect"); hook("reconnect")
+    wait(4); hook("attempt-reconnect"); hook("reconnect")
+    wait(4); say("GlobalProtect rekey due"); hook("attempt-reconnect"); wait(1); hook("attempt-reconnect"); hook("reconnect")
     wait(3600); finish(0)
 if scenario == "stuck":        # neither reconnects nor reacts to a signal
     wait(1); hook("attempt-reconnect")
