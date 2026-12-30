@@ -47,7 +47,7 @@ class Run:
         os.chmod(DIR + "/plan", 0o666)
         open(DIR + "/mode", "w").write(mode)
         text = open(HERE + "/../vpn.command", encoding="utf-8").read()
-        values = dict(CONNECT_SECONDS=60, STABLE_SECONDS=3, RECOVER_SECONDS=4, STOP_SECONDS=3, UNREACHABLE_SECONDS=3600)
+        values = dict(CONNECT_SECONDS=60, STABLE_SECONDS=3, WARN_SECONDS=1, RECOVER_SECONDS=8, STOP_SECONDS=3, UNREACHABLE_SECONDS=3600)
         values.update(limits)
         for name, value in values.items():
             text, n = re.subn(r"(?m)^%s=\d+" % name, "%s=%d" % (name, value), text)
@@ -154,7 +154,7 @@ def test_first_failures():
     check("nothing is left after a failed login", not leftovers(), leftovers())
 
 def test_outage():
-    r = Run("connect:8 " + "unreachable nodns " * 4 + "hold")
+    r = Run("connect:8 " + "unreachable nodns tlsfail busy " * 2 + "hold")
     ok = r.until("隧道已建立", 90, 2)
     check("an outage longer than 5 tries does not stop it", ok, r.out)
     runs = r.runs()
@@ -170,14 +170,14 @@ def test_outage_limit():
     clean("outage limit", r, [])
 
 def test_rejected_later():
-    r = Run("connect:8 badpassword hold")
-    check("a login rejected later stops at once", r.end() and r.code == 1 and "不再用同一組密碼" in r.out and len(r.runs()) == 2, r.out)
+    for scenario in ("badpassword", "badcert"):
+        r = Run("connect:8 %s hold" % scenario)
+        check("%s later: stops at once" % scenario, r.end() and r.code == 1 and "不再用同一組密碼" in r.out and len(r.runs()) == 2, r.out)
 
 def test_expired():
     r = Run("expired:1 expired:4 expired:5 hold")
     check("'Invalid user name' from the logout is not a login error", r.until("中斷約", 60, 3), r.out)
-    # It may be seen while it really is reconnecting, but not every time.
-    check("no 'reconnecting' after OpenConnect has ended", r.out.count("正在重新連線") < 3, r.out)
+    check("an expired login is not shown as reconnecting", "正在重新連線" not in r.out, r.out)
     shown = [int(n) for n in re.findall(r"中斷約 (\d+) 秒", r.out)]
     hooks = [json.loads(l) for l in sh("sudo cat %s/hooks" % DIR).splitlines()]
     lost = [h[1] for h in hooks if h[0] == "attempt-reconnect"]
@@ -206,7 +206,8 @@ def test_rekey():
     r = Run("rekey hold")
     check("a planned rekey is not shown as a lost tunnel", r.until("金鑰已更換") and "更換金鑰，正在重建" in r.out and "[警告]" not in r.out, r.out)
     check("a drop after it is", r.until("通道已恢復") and r.out.count("正在重新連線") == 1, r.out)
-    check("so is a rekey that needs a second try", r.until("通道已恢復", 40, 2) and r.out.count("正在重新連線") == 2 and r.out.count("金鑰已更換") == 1, r.out)
+    check("a drop that is over at once gives no warning", r.until("通道已恢復", 40, 2) and r.out.count("正在重新連線") == 1, r.out)
+    check("a rekey that needs a second try does", r.until("通道已恢復", 40, 3) and r.out.count("正在重新連線") == 2 and r.out.count("金鑰已更換") == 1, r.out)
     r.ctrl_c()
     r.end()
     clean("rekey", r, [])
@@ -235,7 +236,7 @@ def test_offline():
     r = Run("connect:8 unreachable hold")
     r.until("隧道已建立")
     open(DIR + "/offline", "w").close()
-    r.until("連不到學校")
+    r.until("伺服器連不上")
     check("DNS is restored even when vpnc-script cannot do it", dns() == [], dns())
     check("... and it connects again", r.until("隧道已建立", 40, 2), r.out)
     r.ctrl_c()
@@ -268,14 +269,14 @@ def test_hanging():
     r.end()
     clean("hanging setup", r, [])
     r = Run("connect:8 loginhang hold", CONNECT_SECONDS=5)
-    check("a server that never answers counts as unreachable", r.until("隧道已建立", 60, 2) and "連不到學校" in r.out and "連續失敗 1/" not in r.out, r.out)
+    check("a server that never answers counts as unreachable", r.until("隧道已建立", 60, 2) and "伺服器連不上" in r.out and "連續失敗 1/" not in r.out, r.out)
     r.ctrl_c()
     r.end()
     clean("hanging login", r, [])
 
 def test_sleep():
     r = Run("connect:8 unreachable unreachable hold", UNREACHABLE_SECONDS=12)
-    r.until("連不到學校")
+    r.until("伺服器連不上")
     sh("sudo pkill -STOP -f -- --supervise")  # as good as asleep
     time.sleep(17)
     sh("sudo pkill -CONT -f -- --supervise")
@@ -320,6 +321,29 @@ def test_old_files():
     old = open(DIR + "/home/vpn.old.log", encoding="utf-8").read()
     check("a log over 1 MB becomes the old log", old.count("一行紀錄\n") == 90000 and "other line" in old and "OLDCOOKIE" not in old and "一行紀錄" not in r.log(), old[-300:])
     check("logs stay private", all(oct(os.stat(DIR + "/home/" + f).st_mode)[-3:] == "600" for f in ("vpn.log", "vpn.old.log")))
+
+def test_signature():
+    def start():  # without a terminal it stops at the question for the VPN password
+        return sh("HOME=%s /bin/bash %s/vpn.command < /dev/null" % (DIR, DIR))
+    text = open(HERE + "/../vpn.command", encoding="utf-8").read()
+    open(DIR + "/vpn.command", "w", encoding="utf-8").write(text.replace('VPN_USER=""', 'VPN_USER="tester"'))
+    target = sh("PATH=/opt/homebrew/bin:/usr/local/bin command -v openconnect")
+    out = start()
+    check("a valid signature is accepted", "簽章有效" in out and "未輸入密碼" in out, out)
+    with open(target, "a") as f:
+        f.write("# changed\n")
+    out = start()
+    check("a changed openconnect is refused", "缺乏有效" in out and "未輸入密碼" not in out, out)
+    os.remove(target)
+    with open(target, "w") as f:
+        f.write(open(HERE + "/fake-openconnect.py").read())
+    os.chmod(target, 0o755)
+    out = start()
+    if os.uname().machine == "x86_64":
+        check("Intel: one without a signature is accepted", "Intel 版沒有簽章" in out and "未輸入密碼" in out, out)
+    else:
+        check("Apple silicon: one without a signature is refused", "缺乏有效" in out and "未輸入密碼" not in out, out)
+    subprocess.check_call(["codesign", "-s", "-", target])
 
 def test_no_user():
     text = open(HERE + "/../vpn.command", encoding="utf-8").read()
@@ -432,16 +456,30 @@ def real_outage():
     mode("down")
     check("real: notices the lost tunnel", r.until("正在重新連線", 60), r.out)
     check("real: gives up on OpenConnect's own reconnect", r.until("改為重新登入", 60), r.out)
-    check("real: an unreachable server is recognized", r.until("連不到學校 VPN 伺服器", 60, 2), r.out)
+    check("real: an unreachable server is recognized", r.until("伺服器連不上", 60, 2), r.out)
     check("real: DNS is normal during the outage", dns() == [], dns())
     hosts("")
-    check("real: a failed name lookup counts as unreachable too", r.until("getaddrinfo failed", 90) and r.until("連不到學校 VPN 伺服器", 60, r.out.count("連不到學校 VPN 伺服器") + 1), r.out)
+    check("real: a failed name lookup counts as unreachable too", r.until("getaddrinfo failed", 90) and r.until("伺服器連不上", 60, r.out.count("伺服器連不上") + 1), r.out)
     hosts()
     mode("")
     check("real: connects again once the server is back", r.until("隧道已建立", 60, 2), r.out + requests())
     r.ctrl_c()
     r.end()
     real_clean("real outage", r)
+
+def real_busy():
+    r = Run("", RECOVER_SECONDS=8)
+    r.until("連線已穩定")
+    mode("drop busy")
+    check("real: a server under maintenance is tried again", r.until("伺服器連不上", 60, 2) and "503" in r.out, r.out + requests())
+    mode("drop tlsfail")
+    check("real: so is one that drops the TLS connection", r.until("SSL connection failure", 60) and r.until("伺服器連不上", 60, r.out.count("伺服器連不上") + 2), r.out + requests())
+    check("real: ... without sending the password", requests().count(" login.esp") == 1, requests())
+    mode("")
+    check("real: connects once the maintenance is over", r.until("隧道已建立", 60, 2), r.out + requests())
+    r.ctrl_c()
+    r.end()
+    real_clean("real busy", r)
 
 def real_rekey():
     r = Run("", "rekey", RECOVER_SECONDS=30)

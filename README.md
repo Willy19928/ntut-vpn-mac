@@ -11,12 +11,12 @@
 - **中斷後自動重連**：學校官方用戶端連線約 4 小時就會被強制中斷。本腳本在連線中斷後會自動重新登入，不必回來重新輸入密碼。
 - **授權只問一次**：開始時輸入一次 Mac 登入密碼，之後重連或電腦睡眠醒來都不會再問。
 - **密碼不存檔**：VPN 密碼每次自己輸入，不寫進檔案或紀錄。
-- **檢查 OpenConnect 簽章**：執行前用 `codesign` 驗證 `openconnect`，簽章無效就拒絕執行。
+- **檢查 OpenConnect 簽章**：執行前用 `codesign` 驗證 `openconnect`，簽章無效就拒絕執行。Homebrew 的 Intel 版沒有簽章，會略過這項檢查。
 - **還原網路設定**：結束時停止自己啟動的 OpenConnect，並把 DNS 改回連線前的設定。
 
 ## 系統需求
 
-- macOS（Apple Silicon 或 Intel）
+- macOS（Apple Silicon 或 Intel；Homebrew 已停止支援 Intel，安裝時要從原始碼編譯，需要很久）
 - [Homebrew](https://brew.sh/) 與 OpenConnect
 - 可使用 `sudo` 的帳號，也就是 Mac 的系統管理員帳號（建立 VPN 需要）
 
@@ -43,7 +43,7 @@ eval "$(/opt/homebrew/bin/brew shellenv)"
 brew install openconnect
 ```
 
-確認安裝成功，且簽章有效（腳本執行前也會做同樣的檢查）：
+確認安裝成功，且簽章有效（腳本執行前也會做同樣的檢查；Intel 版會顯示沒有簽章，屬於正常）：
 
 ```bash
 openconnect --version
@@ -88,7 +88,7 @@ bash ~/Downloads/vpn.command
 
 - 通道短暫中斷時，OpenConnect 會先自己重連；120 秒內沒有恢復就重新登入。
 - 穩定連線（60 秒以上）結束後立即重新登入。之後若又失敗，依序等 5、10、20、30 秒再試，連續失敗 5 次就停止。
-- 連不到學校伺服器時（例如斷網）最多重試 60 分鐘，不算在 5 次內；這時還沒有送出密碼。
+- 學校伺服器連不上或沒有正常回應時（例如斷網、伺服器維護）最多重試 60 分鐘，不算在 5 次內；這時還沒有送出密碼。
 - 第一次連線就失敗，或帳密被拒、憑證驗證失敗時立即停止，不會反覆送出密碼。
 - 只走 HTTPS/TLS 通道（`--no-dtls`），避免 ESP/UDP 通道在學校定期更換金鑰時中斷數分鐘。
 - 為了能重新登入，VPN 密碼在執行期間保留在記憶體中，不會寫入磁碟。

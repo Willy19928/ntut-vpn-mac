@@ -11,12 +11,12 @@ A script for connecting to the National Taipei University of Technology VPN (`vp
 - **Automatic reconnect**: the university's official client is forcibly disconnected after about 4 hours. This script logs in again on its own when the connection drops, without asking for the password again.
 - **One authorization**: you enter your Mac password once at the start; reconnecting or waking from sleep does not ask for it again.
 - **Nothing saved**: you type the VPN password at every start; it is never written to a file or the log.
-- **OpenConnect signature check**: `openconnect` is verified with `codesign` before use, and the script refuses to run it if the signature is invalid.
+- **OpenConnect signature check**: `openconnect` is verified with `codesign` before use, and the script refuses to run it if the signature is invalid. Homebrew's Intel build is not signed, so the check is skipped for it.
 - **Restores the network settings**: on exit it stops the OpenConnect it started and sets DNS back to what it was before.
 
 ## Requirements
 
-- macOS (Apple Silicon or Intel)
+- macOS (Apple Silicon or Intel; Homebrew has ended support for Intel and builds from source there, which takes long)
 - [Homebrew](https://brew.sh/) and OpenConnect
 - An account that can use `sudo`, i.e. a Mac administrator account (needed to set up the VPN)
 
@@ -43,7 +43,7 @@ eval "$(/opt/homebrew/bin/brew shellenv)"
 brew install openconnect
 ```
 
-Check that it is installed and its signature is valid (the script runs the same check before connecting):
+Check that it is installed and its signature is valid (the script runs the same check before connecting; the Intel build is reported as not signed, which is normal):
 
 ```bash
 openconnect --version
@@ -90,7 +90,7 @@ The script's messages are in Traditional Chinese.
 
 - When the tunnel drops briefly, OpenConnect reconnects by itself first; if that takes more than 120 seconds, the script logs in again.
 - When a stable connection (60 seconds or more) ends, it logs in again at once. If that fails, it waits 5, 10, 20, then 30 seconds between tries and stops after 5 failures in a row.
-- While the university's server cannot be reached (for example, no internet), it keeps trying for up to 60 minutes, apart from the 5 failures. The password has not been sent at that point.
+- While the university's server cannot be reached or does not answer properly (for example, no internet or server maintenance), it keeps trying for up to 60 minutes, apart from the 5 failures. The password has not been sent at that point.
 - If the very first connection fails, the login is rejected or the certificate check fails, it stops at once and never sends the password repeatedly.
 - It uses the HTTPS/TLS tunnel only (`--no-dtls`), because the ESP/UDP tunnel can drop for minutes when the server changes keys.
 - To be able to log in again, the VPN password stays in memory while the script runs. It is never written to disk.
@@ -102,7 +102,7 @@ The script's messages are in Traditional Chinese.
   - setting the DNS of the active network service (for example Wi-Fi) to the university's DNS with `networksetup -setdnsservers`. This setting **persists across restarts**.
 - On disconnect these are removed and DNS is set back to what it was, including DNS servers you had set yourself.
 - While running it keeps its state in `/var/db/ntut-vpn` (readable by root only, no password) and deletes it on exit.
-- All Terminal output is appended to `~/vpn.log` (mode 600). Above 1 MB the log is renamed to `~/vpn.log.old` and started fresh. It holds no password, login cookie or username, but does contain connection details.
+- All Terminal output is appended to `~/vpn.log` (mode 600). Above 1 MB the log is renamed to `~/vpn.old.log` and started fresh. It holds no password, login cookie or username, but does contain connection details.
 
 ## Troubleshooting
 

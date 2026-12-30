@@ -16,19 +16,23 @@ jobs:
           persist-credentials: false
       - run: shellcheck -S warning vpn.command
   test:
-    runs-on: macos-latest
+    runs-on: ${{ matrix.os || 'macos-latest' }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         tests:
-          - test_hold test_first_failures test_rejected_later test_window_closed test_no_user
+          - test_hold test_first_failures test_rejected_later test_window_closed test_no_user test_signature
           - test_outage test_outage_limit test_expired test_rekey
           - test_setup test_hanging test_second_copy
           - test_failure_limit test_recover test_stuck test_stuck_logout test_offline test_crash test_power_loss
           - test_sleep test_ctrl_z test_old_files
           - real_connect real_rejected real_expired real_killed
           - real_outage real_rekey real_hung_logout real_repair
+          - real_busy
+        include:
+          - os: macos-15-intel
+            tests: test_signature test_hold
     steps:
       - uses: actions/checkout@v7
         with:

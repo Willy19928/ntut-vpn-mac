@@ -54,6 +54,16 @@ if scenario == "unreachable":
     say("Failed to open HTTPS connection to vpn.ntut.edu.tw")
     say("Failed to complete authentication")
     sys.exit(1)
+if scenario == "tlsfail":
+    say("SSL connection failure: The TLS connection was non-properly terminated.")
+    say("Failed to open HTTPS connection to vpn.ntut.edu.tw")
+    say("Failed to complete authentication")
+    sys.exit(1)
+if scenario == "busy":         # under maintenance
+    say("Got HTTP response: HTTP/1.1 503 Service Unavailable")
+    say("Unexpected 503 result from server")
+    say("Failed to complete authentication")
+    sys.exit(1)
 if scenario == "loginhang":    # connected, but the server never answers
     wait(3600)
     sys.exit(1)
@@ -63,6 +73,7 @@ if scenario == "nodns":
     sys.exit(1)
 if scenario == "badcert":
     say('Certificate from VPN server "vpn.ntut.edu.tw" failed verification.')
+    say("Failed to open HTTPS connection to vpn.ntut.edu.tw")
     say("Failed to complete authentication")
     sys.exit(1)
 say("POST https://vpn.ntut.edu.tw/ssl-vpn/login.esp")
@@ -106,8 +117,9 @@ if scenario == "recover":      # OpenConnect reconnects by itself
     wait(3600); finish(0)
 if scenario == "rekey":        # a planned rekey, a drop, and a rekey that does not work at once
     wait(1); say("GlobalProtect rekey due"); hook("attempt-reconnect"); hook("reconnect")
+    wait(4); hook("attempt-reconnect"); wait(3); hook("reconnect")
     wait(4); hook("attempt-reconnect"); hook("reconnect")
-    wait(4); say("GlobalProtect rekey due"); hook("attempt-reconnect"); wait(1); hook("attempt-reconnect"); hook("reconnect")
+    wait(4); say("GlobalProtect rekey due"); hook("attempt-reconnect"); wait(1); hook("attempt-reconnect"); wait(3); hook("reconnect")
     wait(3600); finish(0)
 if scenario == "stuck":        # neither reconnects nor reacts to a signal
     wait(1); hook("attempt-reconnect")

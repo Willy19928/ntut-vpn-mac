@@ -14,8 +14,9 @@ STATE_DIR="/private/var/db/ntut-vpn"  # 只有 root 能讀；正常結束時會�
 MAX_FAILURES=5            # 連上過之後，連續失敗幾次就停止
 CONNECT_SECONDS=180       # 從登入到設定完路由最多等多久
 STABLE_SECONDS=60         # 連線維持多久才算穩定
+WARN_SECONDS=3            # 通道中斷多久才顯示警告
 RECOVER_SECONDS=120       # OpenConnect 自己重連最多等多久
-UNREACHABLE_SECONDS=3600  # 連不到伺服器時最多重試多久（不含睡眠時間）
+UNREACHABLE_SECONDS=3600  # 伺服器連不上或沒有正常回應時最多重試多久（不含睡眠時間）
 STOP_SECONDS=20           # 斷線時等 OpenConnect 自己結束多久
 
 say() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
@@ -176,10 +177,14 @@ login_rejected() (
         -e 'verif[[:alnum:]_]* failed' -e '--servercert'
 )
 
-# 連不到伺服器：只送過登入前的查詢（prelogin.esp）就連線失敗或沒有回應，密碼還沒送出。
+# 伺服器連不上或沒有正常回應（例如斷網、維護中）：只送過登入前的查詢（prelogin.esp）就失敗，
+# 密碼還沒送出。憑證有問題時也會出現 Failed to open HTTPS，要先用 login_rejected 排除。
 server_unreachable() (
     export LC_ALL=C
-    { [[ $FORCED -eq 1 ]] || grep -Eq 'Failed to connect to host |getaddrinfo failed for host ' "$1"; } &&
+    { [[ $FORCED -eq 1 ]] || grep -Eq \
+        -e 'Failed to connect to host |getaddrinfo failed for host |Failed to open HTTPS connection to ' \
+        -e 'Failed to (read from|write to) [^ ]+ socket|Error (reading|fetching) HTTP response|Failed to parse HTTP response' \
+        -e 'HTTP/1\.[01] 5[0-9][0-9]([^0-9]|$)|Unexpected (5[0-9][0-9] result|empty response body) ' "$1"; } &&
         grep -Eq '(GET|POST) https://[^ ]*/prelogin\.esp' "$1" &&
         ! grep -E '(GET|POST) https://' "$1" | grep -Evq '/prelogin\.esp'
 )
@@ -226,16 +231,14 @@ read_events() {
                 else
                     continue
                 fi
-                if [[ $ENDED -eq 1 ]]; then
-                    :  # OpenConnect 已經結束，沒有在重連
-                elif [[ $REKEYING -eq 1 ]]; then
+                if [[ $REKEYING -eq 0 ]]; then
+                    LOST=1
+                elif [[ $ENDED -eq 0 ]]; then
                     say "[資訊] 學校定期更換金鑰，正在重建通道。"
-                else
-                    say "[警告] 通道中斷，OpenConnect 正在重新連線。"
                 fi
                 ;;
             reconnect.done)
-                RECOVERING_SINCE=""
+                RECOVERING_SINCE="" LOST=0
                 REKEYS=$(count_rekeys)
                 tunnel_usable "$at"
                 ;;
@@ -246,6 +249,15 @@ read_events() {
     done
 }
 
+# 通道中斷幾秒還沒恢復才警告。登入每 4 小時到期一次，OpenConnect 那時會立刻放棄重連。
+warn_if_lost() {
+    if [[ $LOST -eq 0 || $((AWAKE - RECOVERING_SINCE)) -lt $WARN_SECONDS ]]; then return; fi
+    LOST=0
+    if ! LC_ALL=C grep -q 'Cookie is no longer valid' "$SESSION/output"; then
+        say "[警告] 通道中斷，OpenConnect 正在重新連線。"
+    fi
+}
+
 # 執行一輪 OpenConnect，直到它結束。結果放在 CONNECTED、STABLE、FORCED 和 $SESSION/output。
 run_session() {
     local pid="" job i=0 started
@@ -254,7 +266,7 @@ run_session() {
     SESSION_NUMBER=$((SESSION_NUMBER + 1))
     SESSION="$STATE_DIR/session-$SESSION_NUMBER"
     CONNECTED=0 STABLE=0 FORCED=0 SETUP_FAILED=0 CONNECTED_AT=0 RECOVERING_SINCE=""
-    REKEYS=0 REKEYING=0 ENDED=0
+    REKEYS=0 REKEYING=0 LOST=0 ENDED=0
     mkdir "$SESSION" || return 1
     : > "$SESSION/events"
     : > "$SESSION/output"
@@ -311,6 +323,7 @@ HOOK
         tick
         check_parent
         read_events
+        warn_if_lost
         if [[ $STOP -eq 1 ]]; then
             say "[資訊] 正在斷線並還原網路設定，請稍候..."
             stop_openconnect "$pid" "$SESSION"
@@ -413,7 +426,7 @@ supervise() {
             unreachable=$((unreachable + 1))
             waited=$((AWAKE - unreachable_since))
             if [[ $waited -ge $UNREACHABLE_SECONDS ]]; then
-                say "[停止] 連不到學校 VPN 伺服器已超過 $((UNREACHABLE_SECONDS / 60)) 分鐘。請確認網路後重新執行。"
+                say "[停止] 學校 VPN 伺服器連不上或沒有正常回應，已超過 $((UNREACHABLE_SECONDS / 60)) 分鐘。請確認網路後重新執行。"
                 return 1
             fi
         else
@@ -433,7 +446,7 @@ supervise() {
             *) delay=30 ;;
         esac
         if [[ $try -eq 1 ]]; then
-            say "[警告] 連不到學校 VPN 伺服器，${delay} 秒後再試（已持續 $((waited / 60)) 分鐘，最多 $((UNREACHABLE_SECONDS / 60)) 分鐘）。"
+            say "[警告] 學校 VPN 伺服器連不上或沒有正常回應，${delay} 秒後再試（已持續 $((waited / 60)) 分鐘，最多 $((UNREACHABLE_SECONDS / 60)) 分鐘）。"
         elif [[ $delay -eq 0 ]]; then
             say "[資訊] VPN 隧道已中斷，立即重新登入。"
         else
@@ -506,18 +519,24 @@ exec > >(trap '' INT TERM HUP QUIT; exec tee -a "$LOGFILE") 2>&1
 echo "=== 北科大 VPN 工具 ==="
 date
 
-# Binary 完整性與來源驗證
+# 檢查執行檔有沒有損壞（簽章無法證明來源）
 OPENCONNECT_BIN="$(command -v openconnect)"
 if [[ -z "$OPENCONNECT_BIN" ]]; then
     echo "[錯誤] 找不到 openconnect 執行檔"
     exit 1
 fi
-if ! codesign -v "$OPENCONNECT_BIN" &>/dev/null; then
-    echo "[錯誤] ${OPENCONNECT_BIN} 缺乏有效的 macOS 程式碼簽章！"
-    echo "       系統已強制攔截。請確認 Homebrew 來源是否遭到惡意替換。"
-    exit 1
+SIGNATURE="簽章有效"
+if ! REASON="$(LC_ALL=C codesign -v "$OPENCONNECT_BIN" 2>&1)"; then
+    # Homebrew 不替 Intel 版簽章，macOS 也不要求；有簽章但已失效的仍然拒絕。
+    if [[ "$(uname -m)" == x86_64 && "$REASON" == *"not signed at all"* ]]; then
+        SIGNATURE="Intel 版沒有簽章"
+    else
+        echo "[錯誤] ${OPENCONNECT_BIN} 缺乏有效的 macOS 程式碼簽章！"
+        echo "       檔案可能已損壞或被改過，請執行 brew reinstall openconnect 後再試。"
+        exit 1
+    fi
 fi
-echo "[資訊] 載入執行檔: ${OPENCONNECT_BIN} (簽章狀態：安全)"
+echo "[資訊] 載入執行檔: ${OPENCONNECT_BIN}（${SIGNATURE}）"
 
 VPNC_SCRIPT="$(LC_ALL=C "$OPENCONNECT_BIN" --version 2>/dev/null | LC_ALL=C sed -n 's/^Default vpnc-script.*: *//p')"
 if [[ ! -x "$VPNC_SCRIPT" ]]; then

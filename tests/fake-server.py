@@ -34,6 +34,8 @@ def note(text):
 def client(raw, context):
     try:
         raw.settimeout(60)
+        if "tlsfail" in mode():
+            return
         conn = context.wrap_socket(raw, server_side=True)
         data = b""
         while True:
@@ -86,6 +88,8 @@ def client(raw, context):
                         except (socket.timeout, ssl.SSLWantReadError):
                             pass
                     return
+            if "busy" in mode():
+                status, text = "503 Service Unavailable", "maintenance"
             conn.sendall(("HTTP/1.1 %s\r\nContent-Type: application/xml\r\nContent-Length: %d\r\n\r\n%s" % (status, len(text), text)).encode())
     except (OSError, ValueError, IndexError) as e:
         note("error %r" % e)
